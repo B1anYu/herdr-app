@@ -115,8 +115,8 @@ fn pane_size(n: &Node, size: Size<Pixels>, target: &str, frame: Option<&PaneFram
     }
 }
 
-/// The tab area and the cell size.
-type Geometry = (Size<Pixels>, Size<Pixels>);
+/// The active space, tab area and the cell size.
+type Geometry = (String, Size<Pixels>, Size<Pixels>);
 
 /// Whether hidden tabs fit the window: the geometry seen at the last tick, and
 /// whether they were sized for it.
@@ -164,23 +164,27 @@ impl AppWindow {
 
     /// Terminals in hidden tabs keep the size they last had on screen, so a tab shown
     /// after the window changed size draws its old screens, then jumps once the programs
-    /// redraw. Once the window settles (the same at two ticks), they are sized as their
-    /// panes would be, so the programs redraw out of sight.
+    /// redraw. Once the window settles (the same at two ticks), hidden tabs in the
+    /// active space are sized as their panes would be, so the programs redraw out of sight.
+    /// Other spaces may remember a different side-panel state (and therefore a different
+    /// terminal width), so leave their tabs untouched to avoid cross-space SIGWINCH churn.
     pub(super) fn fit_hidden_tabs(&mut self, window: &Window, cx: &App) {
+        let Some(space_id) = self.model.active_space().map(|s| s.id.clone()) else { return };
         let Some((_, area)) = self.context_area() else { return };
         let cell = crate::terminal::cell_size(window);
-        let now = (area, cell);
-        match self.hidden_fit {
-            HiddenFit::Done(g) if g == now => return,
-            HiddenFit::Seen(g) if g == now => self.hidden_fit = HiddenFit::Done(now),
+        let now = (space_id, area, cell);
+        match &self.hidden_fit {
+            HiddenFit::Done(g) if *g == now => return,
+            HiddenFit::Seen(g) if *g == now => self.hidden_fit = HiddenFit::Done(now),
             _ => {
                 self.hidden_fit = HiddenFit::Seen(now);
                 return;
             }
         }
+        let Some(space) = self.model.active_space() else { return };
         let scale = window.scale_factor();
-        let active = self.model.active_tab().map(|t| t.id.clone());
-        for tab in self.model.tabs().filter(|t| Some(&t.id) != active.as_ref()) {
+        let active = space.active.as_deref();
+        for tab in space.tabs.iter().filter(|t| Some(t.id.as_str()) != active) {
             for pane in tab.shown().panes() {
                 if let Some(t) = self.terms.get(&pane.id)
                     && let Some((cols, rows)) = self.shown_size(tab, &pane.id, window)

@@ -121,6 +121,10 @@ struct Grid {
     blink: Option<(Instant, bool, (u16, u16, usize))>,
     /// The cursor the last frame drew blinks, so a timer keeps it going.
     blinks: bool,
+    /// personal: a resize seen during prepaint on an already-attached pane,
+    /// deferred briefly so a 1-frame space-switch panel restore or drag burst
+    /// does not trigger redundant scrollback reflows and SIGWINCHes.
+    pending_fit: Option<((u16, u16, Size<Pixels>, u32), Task<()>)>,
 }
 
 pub struct TerminalView {
@@ -177,6 +181,10 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// personal: how long each half of the cursor's blink lasts, as in Ghostty.
 const BLINK_PERIOD: Duration = Duration::from_millis(530);
 
+/// personal: settle window before a live pane resize reflows Ghostty scrollback
+/// and sends SIGWINCH, absorbing 1-frame per-space panel toggles and drag bursts.
+const RESIZE_SETTLE: Duration = Duration::from_millis(80);
+
 pub fn next_frame() {
     FRAME.fetch_add(1, Ordering::Relaxed);
 }
@@ -226,6 +234,7 @@ impl Grid {
 
     /// Sizes the screen to `cols` x `rows` of `cell` at `scale`; the program hears of a change.
     fn fit(&mut self, cols: u16, rows: u16, cell: Size<Pixels>, scale: f32) {
+        self.pending_fit = None;
         self.cell = cell;
         self.scale = scale;
         let dev = device_cell(cell, scale);
@@ -308,6 +317,7 @@ impl TerminalView {
                 painted_with: (0, Size::default(), String::new(), Vec::new(), 0, false, 0),
                 blink: None,
                 blinks: false,
+                pending_fit: None,
             })),
             focus: cx.focus_handle(),
             was_focused: false,
@@ -361,6 +371,7 @@ impl TerminalView {
             }
             g.vt_cell = cell;
             g.told_display = None;
+            g.pending_fit = None;
             g.core = core.clone();
             g.channel = None;
             if g.attach_ready {
@@ -627,6 +638,7 @@ impl TerminalView {
 
     /// A hidden pane cannot render its focus loss.
     pub fn blur(&mut self) {
+        self.grid.borrow_mut().pending_fit = None;
         if self.was_focused {
             self.was_focused = false;
             let g = self.grid.borrow();
@@ -2234,6 +2246,7 @@ impl Render for TerminalView {
         let grid = self.grid.clone();
         let grid_paint = self.grid.clone();
         let selection_view = cx.entity().downgrade();
+        let resize_view = selection_view.clone();
         let (input_focus, input_view) = (self.focus.clone(), cx.entity());
         let ended = self.ended.clone().or_else(|| self.lost.then(|| "reconnecting to core…".to_owned()));
         let search_input = self.search_open.then(|| self.search_input.clone()).flatten();
@@ -2359,9 +2372,35 @@ impl Render for TerminalView {
             }))
             .child(
                 canvas(
-                    move |bounds, window, _cx| {
+                    move |bounds, window, cx| {
                         let (cols, rows) = grid_size(bounds.size, cell);
-                        grid.borrow_mut().fit(cols, rows, cell, window.scale_factor());
+                        let scale = window.scale_factor();
+                        let dev = device_cell(cell, scale);
+                        let mut g = grid.borrow_mut();
+                        if !g.attach_ready || ((cols, rows) == (g.vt.cols, g.vt.rows) && dev == g.vt_cell) {
+                            g.fit(cols, rows, cell, scale);
+                        } else {
+                            g.cell = cell;
+                            g.scale = scale;
+                            g.refresh_theme(&vt::theme(), dev);
+                            let target = (cols, rows, cell, scale.to_bits());
+                            if g.pending_fit.as_ref().is_none_or(|(t, _)| *t != target) {
+                                let view = resize_view.clone();
+                                let task = cx.spawn(async move |cx| {
+                                    cx.background_executor().timer(RESIZE_SETTLE).await;
+                                    let _ = view.update(cx, |this, cx| {
+                                        let mut g = this.grid.borrow_mut();
+                                        let Some(((c, r, cell, scale_bits), _)) = g.pending_fit.take() else { return };
+                                        if this.on_screen_this_frame() {
+                                            g.fit(c, r, cell, f32::from_bits(scale_bits));
+                                            drop(g);
+                                            cx.notify();
+                                        }
+                                    });
+                                });
+                                g.pending_fit = Some((target, task));
+                            }
+                        }
                     },
                     move |bounds, _, window, cx| {
                         paint_grid(bounds, &grid_paint, focused, window, cx);

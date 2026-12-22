@@ -184,10 +184,13 @@ fn hidden_tabs_follow(cx: &mut gpui::TestAppContext) {
         tab.focus("a2");
         this.model.add_space("space", "test", "/", tab);
         this.model.add_tab("space", super::Tab::new("tb", "", "b", "probe-b"));
+        this.model.add_space("other", "other", "/other", super::Tab::new("tc", "", "c", "probe-c"));
+        this.model.active = Some("space".into());
         this.sync(window, cx);
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let dims = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, cx| ["a", "a2"].map(|p| this.terms[p].view.read(cx).dimensions()));
+    let other_before = view.update(cx, |this, cx| this.terms["c"].view.read(cx).dimensions());
     let before = dims(cx);
     cx.simulate_resize(size(px(1400.0), px(900.0)));
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -198,6 +201,11 @@ fn hidden_tabs_follow(cx: &mut gpui::TestAppContext) {
     let fitted = dims(cx);
     eprintln!("hidden tab: {before:?} before the window grew, {fitted:?} once it settled");
     assert_ne!(fitted, before, "a settled window must size the hidden tab's terminals");
+    assert_eq!(
+        view.update(cx, |this, cx| this.terms["c"].view.read(cx).dimensions()),
+        other_before,
+        "hidden tabs in another space must not be resized to the active space's panel geometry"
+    );
     // Shown, the panes draw with the size they were given: nothing changes.
     view.update_in(cx, |this, window, cx| {
         this.model.select_tab("ta");
