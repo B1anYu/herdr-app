@@ -266,7 +266,7 @@ struct Term {
 }
 
 enum TerminalChange {
-    Keep { space: String, tab: String, pane: String, name: String, target: Option<String>, axis: Axis },
+    Keep { space: String, tab: String, pane: String, name: String, target: Option<String>, axis: Axis, create_space: Option<String> },
     Park,
 }
 
@@ -418,6 +418,9 @@ pub struct AppWindow {
     documents_watching: bool,
     draining: bool,
     changing_terminals: HashSet<String>,
+    /// In-flight `herdr.space=auto` adoptions (`addr -> (machine, folder, space_id)`),
+    /// so concurrent `auto` terminals in the same folder share one new space.
+    pending_auto_spaces: HashMap<String, (Option<String>, String, String)>,
     /// Closed terminals stay excluded until kill completes and a listing drops them.
     closing_terminals: HashMap<String, bool>,
     pending_terminals: std::collections::BTreeMap<String, PendingTerminalChange>,
@@ -516,6 +519,7 @@ impl AppWindow {
             documents_watching: false,
             draining: false,
             changing_terminals: HashSet::new(),
+            pending_auto_spaces: HashMap::new(),
             closing_terminals: HashMap::new(),
             pending_terminals: Default::default(),
             documents: {
@@ -809,6 +813,7 @@ impl AppWindow {
     fn reconnected(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
         tracing::info!("reconnected to the core");
         self.core_generation += 1;
+        self.pending_auto_spaces.clear();
         self.documents_watching = false;
         for (machine, slot) in &mut self.documents {
             slot.available = false;
@@ -2158,18 +2163,36 @@ impl AppWindow {
                 let machine = a.split_once('/').map(|(m, _)| m);
                 if !self.documents.get(machine.unwrap_or("")).is_some_and(|s| s.available) { return None; }
                 let labels = r.get("labels")?;
-                let space = labels.get("herdr.space")?.as_str().filter(|s| !s.is_empty())?;
+                let space_label = labels.get("herdr.space")?.as_str().filter(|s| !s.is_empty())?;
                 let tab = labels.get("herdr.tab").and_then(Value::as_str).filter(|s| !s.is_empty());
-                Some((a.clone(), crate::mirror::qualify(space, machine), tab.map(|t| crate::mirror::qualify(t, machine))))
+                Some((a.clone(), space_label.to_owned(), tab.map(|t| crate::mirror::qualify(t, machine))))
             }).collect::<Vec<_>>();
         orphans.sort();
-        for (addr, space, tab) in orphans {
-            self.start_adoption(addr, space, tab, window, cx);
+        for (addr, space_label, tab) in orphans {
+            let machine = addr.split_once('/').map(|(m, _)| m);
+            let (space, auto_space) = if space_label == "auto" {
+                let folder = self.terminal_folder(&addr);
+                let ci = machine.is_none() && cfg!(windows);
+                let resolved = self
+                    .space_matching_folder(machine, &folder)
+                    .or_else(|| {
+                        self.pending_auto_spaces
+                            .values()
+                            .find(|(m, f, _)| m.as_deref() == machine && same_folder(f, &folder, ci))
+                            .map(|(_, _, id)| id.clone())
+                    })
+                    .unwrap_or_else(|| self.model.fresh_id_on("sp", machine));
+                self.pending_auto_spaces.insert(addr.clone(), (machine.map(str::to_owned), folder, resolved.clone()));
+                (resolved, true)
+            } else {
+                (crate::mirror::qualify(&space_label, machine), false)
+            };
+            self.start_adoption(addr, space, tab, auto_space, window, cx);
         }
         false
     }
 
-    fn start_adoption(&mut self, addr: String, space: String, tab: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_adoption(&mut self, addr: String, space: String, tab: Option<String>, auto_space: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.changing_terminals.insert(addr.clone());
         let core = self.core.clone();
         let generation = self.core_generation;
@@ -2178,7 +2201,14 @@ impl AppWindow {
             let ready = cx.background_executor().spawn(async move {
                 let record = core.call("terminal.get", json!({"terminal":address}))?;
                 let machine = address.split_once('/').map(|(m, _)| m);
-                if !adoptable(&record, &wanted_space, wanted_tab.as_deref(), machine) { return Ok(false); }
+                let expected = if auto_space { "auto" } else { wanted_space.as_str() };
+                if !adoptable(&record, expected, wanted_tab.as_deref(), machine) { return Ok(false); }
+                if auto_space {
+                    core.call(
+                        "terminal.label",
+                        json!({"terminal":address,"labels":{"herdr.space":crate::mirror::local(&wanted_space, machine)}}),
+                    )?;
+                }
                 if record["keep"].as_bool() != Some(true) {
                     core.call("terminal.keep", json!({"terminal":address,"keep":true}))?;
                 }
@@ -2186,6 +2216,7 @@ impl AppWindow {
             }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.changing_terminals.remove(&addr);
+                this.pending_auto_spaces.remove(&addr);
                 if generation != this.core_generation || this.draining { return; }
                 if matches!(ready, Ok(true)) && this.model.pane_of(&addr).is_none()
                     && this.require_document(addr.split_once('/').map(|(m, _)| m)).is_ok()
@@ -2196,6 +2227,36 @@ impl AppWindow {
                 }
             });
         }).detach();
+    }
+
+    /// Best known folder for a live terminal: tracked cwd, else core's record, else local home.
+    fn terminal_folder(&self, addr: &str) -> String {
+        let rec = self.live.get(addr);
+        self.cwds
+            .get(addr)
+            .cloned()
+            .or_else(|| {
+                rec.and_then(|r| r.get("foreground").and_then(|f| f.get("cwd")).or_else(|| r.get("cwd")))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| mods::home().to_string_lossy().into_owned())
+    }
+
+    /// An existing space on `machine` whose folder matches `folder`, preferring the active space.
+    fn space_matching_folder(&self, machine: Option<&str>, folder: &str) -> Option<String> {
+        let ci = machine.is_none() && cfg!(windows);
+        if let Some(active) = self.model.active_space()
+            && active.machine.as_deref() == machine
+            && same_folder(&active.folder, folder, ci)
+        {
+            return Some(active.id.clone());
+        }
+        self.model
+            .spaces
+            .iter()
+            .find(|s| s.machine.as_deref() == machine && same_folder(&s.folder, folder, ci))
+            .map(|s| s.id.clone())
     }
 
     /// Puts a live terminal where its labels say, without changing what's
@@ -2209,13 +2270,7 @@ impl AppWindow {
         let new_ctx = Tab::new(&ctx_id, "", &pane, addr);
         if self.model.space(space).is_none() {
             // Its live folder may not be read yet: the core's record has it.
-            let rec = self.live.get(addr);
-            let folder = self
-                .cwds
-                .get(addr)
-                .cloned()
-                .or_else(|| rec.and_then(|r| r.get("foreground").and_then(|f| f.get("cwd")).or_else(|| r.get("cwd"))).and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_else(|| mods::home().to_string_lossy().into_owned());
+            let folder = self.terminal_folder(addr);
             let active = self.model.active.clone();
             self.model.add_space(space, "", &folder, new_ctx);
             self.model.space_mut(space).unwrap().machine = machine;
@@ -2591,8 +2646,11 @@ impl AppWindow {
         born.get(addr).is_some_and(|t| t.elapsed() < Duration::from_secs(5))
     }
 
-    /// Gives a running terminal without a pane (a sub-agent, say) one in the
-    /// shown space and focuses it; already in a pane: focuses that.
+    /// Gives a running terminal without a pane (a sub-agent or detached
+    /// terminal) one and focuses it; already in a pane: focuses that.
+    /// Splits stay in the shown space on the same machine; tab placement picks
+    /// the shown/ancestor space for sub-agents or matches/creates a space by
+    /// cwd on the terminal's own machine for detached terminals.
     fn keep_terminal(&mut self, addr: &str, place: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
         if let Some(p) = self.model.pane_of(addr) {
             self.model.focus_pane(&p);
@@ -2600,22 +2658,46 @@ impl AppWindow {
         }
         if !self.live.contains_key(addr) { return Err(format!("no running terminal {addr:?}")); }
         if self.changing_terminals.contains(addr) { return Err("This terminal already has a pane change in progress.".into()); }
-        let space = self.model.active_space().map(|p| p.id.clone()).ok_or("no space to keep it in")?;
-        let machine = self.machine_of(&space);
-        if addr.split_once('/').map(|(m, _)| m) != machine.as_deref() {
-            return Err("A terminal's pane must stay on its own machine.".into());
-        }
-        self.require_document(machine.as_deref())?;
-        let target = matches!(place, "right" | "down").then(|| self.model.focused_pane()).flatten();
+        let term_machine = addr.split_once('/').map(|(m, _)| m);
+        self.require_document(term_machine)?;
+        let active_space = self.model.active_space().map(|p| p.id.clone());
+        let active_same_machine = active_space.as_deref().is_some_and(|s| self.machine_of(s).as_deref() == term_machine);
+        let (space, target, create_space) = if matches!(place, "right" | "down") {
+            let space = active_space.ok_or("no space to keep it in")?;
+            if !active_same_machine {
+                return Err("A terminal's pane must stay on its own machine.".into());
+            }
+            (space, self.model.focused_pane(), None)
+        } else {
+            let root = self.root_agent(addr);
+            let ancestor_space = (root != addr)
+                .then(|| self.model.pane_of(&root))
+                .flatten()
+                .and_then(|p| self.model.space_of(&p))
+                .filter(|s| s.machine.as_deref() == term_machine)
+                .map(|s| s.id.clone());
+            if ancestor_space.is_some() && active_same_machine {
+                (active_space.unwrap(), None, None)
+            } else if let Some(space) = ancestor_space {
+                (space, None, None)
+            } else {
+                let folder = self.terminal_folder(addr);
+                if let Some(space) = self.space_matching_folder(term_machine, &folder) {
+                    (space, None, None)
+                } else {
+                    (self.model.fresh_id_on("sp", term_machine), None, Some(folder))
+                }
+            }
+        };
         let ctx = target.as_deref().and_then(|p| self.model.tab_of(p)).map(|t| t.id.clone())
-            .unwrap_or_else(|| self.model.fresh_id_on("tb", machine.as_deref()));
-        let pane = self.model.fresh_id_on("p", machine.as_deref());
+            .unwrap_or_else(|| self.model.fresh_id_on("tb", term_machine));
+        let pane = self.model.fresh_id_on("p", term_machine);
         let name = self.live.get(addr).and_then(|r| r["name"].as_str()).filter(|s| !s.is_empty()).map(str::to_owned)
             .or_else(|| self.model.agents.get(addr).and_then(|a| a.app.as_deref()).map(crate::programs::name)).unwrap_or_else(|| addr.to_owned());
         let (address, place) = (addr.to_owned(), place.to_owned());
-        let reply = json!({"pending":true,"terminal":addr,"pane":pane,"tab":ctx});
+        let reply = json!({"pending":true,"terminal":addr,"pane":pane,"tab":ctx,"space":space});
         self.start_terminal_change(address, TerminalChange::Keep {
-            space, tab: ctx, pane, name, target, axis: if place == "right" { Axis::Row } else { Axis::Column },
+            space, tab: ctx, pane, name, target, axis: if place == "right" { Axis::Row } else { Axis::Column }, create_space,
         }, window, cx);
         Ok(reply)
     }
@@ -2669,13 +2751,21 @@ impl AppWindow {
             return;
         }
         match change {
-            TerminalChange::Keep { space, tab, pane, name, target, axis } => {
+            TerminalChange::Keep { space, tab, pane, name, target, axis, create_space } => {
                 if !self.live.contains_key(&address) { return; }
                 if self.model.space(&space).is_none() {
-                    if let Err(error) = self.park_terminal(&address, window, cx) {
-                        tracing::error!("cannot undo pane placement into closed space: {error}");
+                    if let Some(folder) = create_space {
+                        let machine = address.split_once('/').map(|(m, _)| m.to_owned());
+                        self.model.add_space(&space, "", &folder, Tab::new(&tab, &name, &pane, &address));
+                        if let Some(sp) = self.model.space_mut(&space) {
+                            sp.machine = machine;
+                        }
+                    } else {
+                        if let Err(error) = self.park_terminal(&address, window, cx) {
+                            tracing::error!("cannot undo pane placement into closed space: {error}");
+                        }
+                        return;
                     }
-                    return;
                 }
                 if self.model.pane_of(&address).is_none() {
                     let destination = target.filter(|p| self.model.tab_of(p).is_some_and(|t| t.id == tab))
@@ -4834,6 +4924,30 @@ fn running_argv(rec: &serde_json::Map<String, Value>) -> Option<&Value> {
     rec.get("foreground").and_then(|f| f.get("argv")).filter(|a| a.as_array().is_some_and(|a| !a.is_empty())).or_else(|| rec.get("argv"))
 }
 
+/// Trims trailing path separators while preserving `/` and Windows drive roots (`C:\`).
+fn norm_folder(path: &str) -> String {
+    let mut s = path.trim();
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s = &s[..s.len() - 1];
+    }
+    s.to_owned()
+}
+
+fn same_folder(a: &str, b: &str, case_insensitive: bool) -> bool {
+    let (a, b) = (norm_folder(a), norm_folder(b));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if case_insensitive {
+        a.replace('\\', "/").eq_ignore_ascii_case(&b.replace('\\', "/"))
+    } else {
+        a == b
+    }
+}
+
 /// Whether the core's record still puts a terminal in this space and tab and
 /// it still runs. A listing taken just before it ended still shows it running,
 /// and labels outlive the program: putting it back would show a dead pane.
@@ -6241,6 +6355,20 @@ export default class SystemToast extends View {
         let terminals = super::default_layout("terminals");
         assert!(terminals.find("tabs").is_some());
         assert!(matches!(terminals.find("main").and_then(|n| n.content()), Some(super::Content::Context { .. })));
+    }
+
+    #[test]
+    fn folder_matching_normalizes_separators_and_preserves_roots() {
+        assert_eq!(super::norm_folder("/home/u/repo/"), "/home/u/repo");
+        assert_eq!(super::norm_folder("/"), "/");
+        assert_eq!(super::norm_folder(r"C:\"), r"C:\");
+        assert_eq!(super::norm_folder(r"C:\Users\u\proj\\"), r"C:\Users\u\proj");
+        assert!(super::same_folder("/home/u/repo/", "/home/u/repo", false));
+        assert!(!super::same_folder("/home/u/Repo", "/home/u/repo", false));
+        assert!(super::same_folder(r"C:\Users\U\Proj\", "c:/users/u/proj", true));
+        assert!(!super::same_folder("", "", true));
+        let auto = serde_json::json!({ "state": "live", "labels": { "herdr.space": "auto" } });
+        assert!(super::adoptable(&auto, "auto", None, Some("wsl")));
     }
 
     #[test]

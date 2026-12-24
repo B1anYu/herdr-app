@@ -88,10 +88,13 @@ terminal was created, not that its program started correctly. If it exits
 with a nonzero code within two seconds, the window shows an error toast with
 the exit code and last output lines.
 
-A terminal started with hc opts into the window with `herdr.space=<id>`.
-`herdr.tab=<id>` chooses its tab; without it, Herdr creates a tab in that space.
-Unlabeled workers stay hidden. Do not add labels just to run a background
-worker. Use app commands when the
+A terminal started with hc opts into the window with `herdr.space=<id>`,
+or `herdr.space=auto` to match an existing space on that machine by cwd (or
+create one). `herdr.tab=<id>` chooses its tab; without it, Herdr creates a tab
+in that space. Unlabeled workers stay out of spaces/tabs, though independent
+or orphaned live terminals (no pane and no placed parent) appear under
+Detached in the Agents sidebar where they can be peeked or kept. Do not add
+labels just to run a background worker. Use app commands when the
 user wants to see a new tab or split, hc for orchestration that need not change
 the screen.
 

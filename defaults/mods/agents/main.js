@@ -53,6 +53,9 @@ const kidStatus = (k, listed) => {
   const s = listed.get(k.address) ?? k.status;
   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
 };
+// A detached terminal has no parent to report to, so done stays done.
+const detachedStatus = (k) => (k.status === "error" ? "blocked" : k.status);
+const folderBase = (path) => (path ? path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : "");
 const SORTS = [
   { id: "priority", label: "Priority", icon: "clock" },
   { id: "grouped", label: "Grouped by space", icon: "layers" },
@@ -163,13 +166,15 @@ export default class Agents extends View {
   }
 
   // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
-  tree(all, addr, lead = []) {
-    const kids = all.filter((k) => k.parent === addr && k.state === "live");
+  tree(all, addr, lead = [], seen = new Set([addr])) {
+    const kids = all.filter((k) => k.parent === addr && k.state === "live" && !seen.has(k.address));
     return kids.flatMap((k, i) => {
       const last = i === kids.length - 1;
+      const next = new Set(seen);
+      next.add(k.address);
       return [
         { t: k, lines: [...lead, last ? "└" : "├"] },
-        ...this.tree(all, k.address, [...lead, last ? "" : "│"]),
+        ...this.tree(all, k.address, [...lead, last ? "" : "│"], next),
       ];
     });
   }
@@ -219,14 +224,26 @@ export default class Agents extends View {
     let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
+    // Read the pane snapshot once: every host read copies the whole list into JS.
+    const paneList = panes();
+    const placed = new Set(paneList.map((p) => p.terminal).filter(Boolean));
     this.migratePins(all);
     const shown = focused()?.agent;
     const now = Date.now();
     this.track(list, now);
     // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
     // it, it gets no row of its own, unless it's pinned.
-    const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
+    const shownInTree = new Set(list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
+    const nested = collapsed ? new Set() : shownInTree;
     list = list.filter((a) => a.pinned || !nested.has(a.address));
+    // Live terminals with no pane and no placed/shown agent ancestor (e.g.
+    // `hc run --no-parent` or `--outlive-parent` orphans).
+    const detachedCandidates = all.filter((k) => k.state === "live" && !placed.has(k.address) && !shownInTree.has(k.address));
+    const detachedSet = new Set(detachedCandidates.map((k) => k.address));
+    const detachedUrgency = (k) => Math.max(RANK[detachedStatus(k)] ?? 0, ...this.tree(all, k.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0));
+    const detached = detachedCandidates
+      .filter((k) => !k.parent || !detachedSet.has(k.parent))
+      .sort((x, y) => detachedUrgency(y) - detachedUrgency(x) || (y.program?.agent ? 1 : 0) - (x.program?.agent ? 1 : 0) || (x.name || x.address).localeCompare(y.name || y.address));
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";
@@ -274,8 +291,7 @@ export default class Agents extends View {
     // A row reads "space \u00b7 detail": the detail is a tab someone named or the
     // agent's own title, never an automatic tab number unless two rows would
     // otherwise read the same.
-    // Read the pane snapshot once: every host read copies the whole list into JS.
-    const leads = leadPanes(panes());
+    const leads = leadPanes(paneList);
     const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
     const labels = new Map(list.map(a => {
       const tab = tabs.get(a.tab);
@@ -365,6 +381,88 @@ export default class Agents extends View {
         .child(this.status(t, a, byPriority && !isPinned));
     };
 
+    const detachedRow = (k, subs = []) => {
+      const st = detachedStatus(k);
+      const pic = icon(k.program, 16, t.foreground) ?? svg("mods/workspace-chrome/terminal.svg").size(15).flex_none().text_color(t.muted);
+      const machine = k.address.includes("/") ? k.address.split("/")[0] : null;
+      const primary = k.name || k.template || k.program?.name || k.address;
+      const cwdName = folderBase(k.foreground?.cwd || k.cwd);
+      const more = cwdName && cwdName.toLowerCase() !== primary.toLowerCase()
+        ? cwdName
+        : (!k.name && primary !== k.address ? k.address : null);
+      if (collapsed) {
+        return h_flex()
+          .id(`det-${k.address}`)
+          .h(26)
+          .px(8)
+          .flex_none()
+          .items_center()
+          .gap(4)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .tooltip(machine ? `${primary} (${machine})` : primary)
+          .on_click(() => this.peek(k.address))
+          .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(t.dim).child("·"))
+          .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, { status: st }, true)));
+      }
+      const idle = (!st || st === "idle") && k.address !== shown;
+      const keep = div()
+        .id(`keep-${k.address}`)
+        .flex_none()
+        .px(4)
+        .py(1)
+        .rounded(4)
+        .text_size(11.5)
+        .text_color(t.dim)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("Keep in a space")
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          run("terminal.keep", { terminal: k.address });
+          this.hovered = null;
+          cx.notify();
+        })
+        .child("↗");
+      return h_flex()
+        .id(`det-${k.address}`)
+        .px(8)
+        .h(30)
+        .flex_none()
+        .rounded(8)
+        .items_center()
+        .gap(9)
+        .when(k.address === shown, (el) => el.bg(t.selected))
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_hover((on, cx) => {
+          if (on) this.hovered = k.address;
+          else if (this.hovered === k.address) this.hovered = null;
+          cx.notify();
+        })
+        .on_click(() => this.peek(k.address))
+        .child(div().id(`det-fold-${k.address}`)
+          .when(subs.length > 0, (el) => el.on_click((_e, cx) => {
+            cx.stop_propagation();
+            this.folded.has(k.address) ? this.folded.delete(k.address) : this.folded.add(k.address);
+            cx.notify();
+          })).child(pic))
+        .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+          .child(div().min_w(0).max_w(more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(primary))
+          .when(Boolean(more), (el) => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${more}`))))
+        .when(Boolean(machine), (el) => el.child(div().text_size(10).text_color(t.dim).child(machine)))
+        .when(subs.length > 0, (el) => el.child(fold(k, subs)))
+        .when(this.hovered === k.address, (el) => el.child(keep))
+        .when(Boolean(st), (el) => el.child(this.status(t, { status: st }, false)));
+    };
+
+    const detachedWithKids = (k) => {
+      const subs = collapsed ? [] : this.tree(all, k.address);
+      const r = detachedRow(k, subs);
+      if (this.folded.has(k.address)) return [r];
+      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
+    };
+
     // Groups in list order: spaces (grouped) or priority sections. Agents of a
     // space are next to each other in agents(), so neighbours make a group.
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];
@@ -396,15 +494,24 @@ export default class Agents extends View {
           cx.notify();
         })
         .child(div().truncate().text_color(t[g.status] ?? t.dim).child(g.label))
-        .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(g.members.length))))
+        .when(byPriority || !open || g.id === "detached", (el) => el.child(div().text_color(t.dim).child(String(g.members.length))))
         .child(div().flex_1())
         .when(!open, (el) => el
-          .when(!byPriority && top && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
+          .when((!byPriority || g.id === "detached") && top && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
           .child(svg("mods/workspace-chrome/chevron-right.svg").size(11).flex_none().text_color(t.dim)));
     };
-    const rows = collapsed
-      ? list.flatMap(withKids)
-      : groups.flatMap((g) => [header(g), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))]);
+    const detachedGroup = { id: "detached", label: "Detached", status: null, members: detached.map((k) => ({ ...k, status: detachedStatus(k) })) };
+    const detachedRows = detached.length === 0
+      ? []
+      : collapsed
+        ? detached.flatMap(detachedWithKids)
+        : [header(detachedGroup), ...(this.folded.has("detached") ? [] : detached.flatMap(detachedWithKids))];
+    const rows = [
+      ...(collapsed
+        ? list.flatMap(withKids)
+        : groups.flatMap((g) => [header(g), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))])),
+      ...detachedRows,
+    ];
 
     return v_flex()
       .size_full()
@@ -436,7 +543,7 @@ export default class Agents extends View {
             ),
         ),
       )
-      .when(list.length === 0 && !collapsed, (el) =>
+      .when(list.length === 0 && detached.length === 0 && !collapsed, (el) =>
         el.child(div().px(12).text_size(12).text_color(t.dim).child("No agent status yet. Agents show up here when they report their status. Older versions and agents inside tmux may not.")),
       )
       .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).overflow_y_scrollbar().mode("always").children(rows))
